@@ -2,19 +2,16 @@
 
 import { useState, useEffect } from 'react';
 import Link from 'next/link';
-import { ArrowLeft, TrendingUp, Clock, CheckCircle2, XCircle, ArrowUpRight } from 'lucide-react';
+import { Copy, Check, ExternalLink, TrendingUp, Clock, CheckCircle2, XCircle, ChevronRight, Sun, Moon } from 'lucide-react';
 
 interface MerchantStats {
   merchant_pubkey: string;
   total_trades: number;
   completed_trades: number;
-  locked_trades: number;
-  refunded_trades: number;
+  cancelled_trades: number;
   total_volume: string;
   completion_rate: number;
-  avg_completion_time: number;
-  reputation_score: number;
-  first_trade_at: string;
+  avg_completion_time_seconds: number;
   last_trade_at: string;
 }
 
@@ -27,6 +24,38 @@ interface Trade {
   status: 'funded' | 'locked' | 'released' | 'refunded';
   created_at: string;
   released_at: string | null;
+}
+
+function ThemeToggle() {
+  const [dark, setDark] = useState(false);
+  useEffect(() => {
+    setDark(document.documentElement.classList.contains('dark'));
+  }, []);
+  const toggle = () => {
+    const next = !dark;
+    setDark(next);
+    document.documentElement.classList.toggle('dark', next);
+    localStorage.setItem('blipscan-theme', next ? 'dark' : 'light');
+  };
+  return (
+    <button onClick={toggle} className="p-2 rounded-lg hover:bg-secondary transition-colors" title="Toggle theme">
+      {dark ? <Sun size={16} className="text-foreground" /> : <Moon size={16} className="text-foreground" />}
+    </button>
+  );
+}
+
+function CopyButton({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = () => {
+    navigator.clipboard.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+  return (
+    <button onClick={copy} className="p-1 rounded hover:bg-secondary transition-colors" title="Copy">
+      {copied ? <Check size={12} className="text-emerald-500" /> : <Copy size={12} className="text-muted-foreground" />}
+    </button>
+  );
 }
 
 export default function MerchantPage({ params }: { params: { pubkey: string } }) {
@@ -63,11 +92,6 @@ export default function MerchantPage({ params }: { params: { pubkey: string } })
     return `${address.slice(0, 4)}...${address.slice(-4)}`;
   };
 
-  const formatFullAddress = (address: string) => {
-    if (!address) return '—';
-    return `${address.slice(0, 12)}...${address.slice(-12)}`;
-  };
-
   const formatAmount = (amount: string) => {
     const num = parseInt(amount) / 1_000_000;
     return num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -88,21 +112,48 @@ export default function MerchantPage({ params }: { params: { pubkey: string } })
     return `${days}d ago`;
   };
 
-  const getStatusColor = (status: string) => {
-    switch (status) {
-      case 'funded': return 'bg-blue-500/10 text-blue-500 border-blue-500/20';
-      case 'locked': return 'bg-yellow-500/10 text-yellow-500 border-yellow-500/20';
-      case 'released': return 'bg-primary/10 text-primary border-primary/20';
-      case 'refunded': return 'bg-red-500/10 text-red-500 border-red-500/20';
-      default: return 'bg-secondary/50 text-muted-foreground border-border/30';
-    }
+  const getStatusDot = (status: string) => {
+    const colors: Record<string, string> = {
+      funded: 'bg-blue-500',
+      locked: 'bg-yellow-500',
+      released: 'bg-emerald-500',
+      refunded: 'bg-red-500',
+    };
+    return colors[status] || 'bg-gray-400';
   };
 
+  const solscanAccount = (addr: string) => `https://solscan.io/account/${addr}?cluster=devnet`;
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-background flex items-center justify-center">
+        <div className="w-8 h-8 border-2 border-primary/30 border-t-primary rounded-full animate-spin" />
+      </div>
+    );
+  }
+
+  const completionRate = stats?.completion_rate ?? 0;
+  const avgTime = stats?.avg_completion_time_seconds ?? 0;
+  const completedTrades = stats?.completed_trades ?? 0;
+
+  // Compute reputation score client-side
+  const completionPts = completionRate * 0.6;
+  const volumePts = Math.min(20, Math.floor(completedTrades / 5));
+  const speedPts = avgTime > 0 ? Math.max(0, 20 - (avgTime / 3600 * 0.83)) : 0;
+  const reputationScore = Math.min(100, completionPts + volumePts + speedPts);
+
   const getReputationColor = (score: number) => {
-    if (score >= 80) return 'text-primary';
-    if (score >= 60) return 'text-yellow-500';
-    if (score >= 40) return 'text-orange-500';
-    return 'text-red-500';
+    if (score >= 80) return 'text-emerald-600 dark:text-emerald-400';
+    if (score >= 60) return 'text-yellow-600 dark:text-yellow-400';
+    if (score >= 40) return 'text-orange-600 dark:text-orange-400';
+    return 'text-red-600 dark:text-red-400';
+  };
+
+  const getReputationBarColor = (score: number) => {
+    if (score >= 80) return 'bg-emerald-500';
+    if (score >= 60) return 'bg-yellow-500';
+    if (score >= 40) return 'bg-orange-500';
+    return 'bg-red-500';
   };
 
   const getReputationLabel = (score: number) => {
@@ -113,21 +164,13 @@ export default function MerchantPage({ params }: { params: { pubkey: string } })
     return 'Poor';
   };
 
-  if (loading) {
-    return (
-      <div className="min-h-screen bg-background flex items-center justify-center">
-        <div className="w-8 h-8 border-2 border-primary/30 border-t-primary rounded-full animate-spin" />
-      </div>
-    );
-  }
-
-  if (!stats) {
+  if (!stats || stats.total_trades === undefined) {
     return (
       <div className="min-h-screen bg-background flex items-center justify-center">
         <div className="text-center">
           <p className="text-sm text-muted-foreground">Merchant not found</p>
           <Link href="/" className="text-sm text-primary hover:underline mt-2 inline-block">
-            ← Back to explorer
+            Back to explorer
           </Link>
         </div>
       </div>
@@ -136,192 +179,202 @@ export default function MerchantPage({ params }: { params: { pubkey: string } })
 
   return (
     <div className="min-h-screen bg-background">
-      <div className="fixed top-[-10%] right-[-20%] w-[60%] h-[40%] bg-gradient-to-br from-primary/10 via-primary/5 to-transparent blur-[80px] rounded-full pointer-events-none" />
-      <div className="fixed bottom-[-15%] left-[-20%] w-[50%] h-[40%] bg-gradient-to-tr from-primary/5 to-transparent blur-[80px] rounded-full pointer-events-none" />
+      {/* Navbar */}
+      <nav className="border-b border-border bg-card">
+        <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 h-14 flex items-center justify-between">
+          <div className="flex items-center gap-6">
+            <Link href="/" className="flex items-center gap-2">
+              <div className="w-7 h-7 rounded-lg bg-primary flex items-center justify-center">
+                <span className="text-white font-bold text-xs">B</span>
+              </div>
+              <span className="font-semibold text-foreground text-sm">BlipScan</span>
+            </Link>
+            <div className="hidden sm:flex items-center gap-4 text-xs">
+              <Link href="/" className="text-muted-foreground hover:text-foreground transition-colors">Trades</Link>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="px-2 py-0.5 rounded text-[10px] font-medium bg-yellow-100 text-yellow-700 dark:bg-yellow-500/10 dark:text-yellow-400">
+              Devnet
+            </span>
+            <ThemeToggle />
+          </div>
+        </div>
+      </nav>
 
-      <div className="relative z-10 max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
-        {/* Header */}
-        <Link
-          href="/"
-          className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground transition-colors mb-6"
-        >
-          <ArrowLeft size={16} />
-          Back to explorer
-        </Link>
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-6">
+        {/* Breadcrumb */}
+        <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-5">
+          <Link href="/" className="hover:text-foreground transition-colors">Home</Link>
+          <ChevronRight size={12} />
+          <span className="text-foreground">Merchant</span>
+        </div>
 
+        {/* Page header */}
         <div className="mb-6">
-          <h1 className="text-2xl font-semibold text-foreground tracking-tight mb-2">
-            Merchant Profile
-          </h1>
-          <p className="text-sm font-mono text-muted-foreground">{params.pubkey}</p>
-        </div>
-
-        {/* Reputation Score */}
-        <div className="p-6 rounded-2xl bg-secondary/40 backdrop-blur-sm border border-border/30 mb-6">
-          <div className="flex items-center justify-between">
-            <div>
-              <p className="text-xs text-muted-foreground/60 mb-1">Reputation Score</p>
-              <div className="flex items-baseline gap-2">
-                <h2 className={`text-4xl font-semibold tracking-tight ${getReputationColor(stats.reputation_score)}`}>
-                  {stats.reputation_score.toFixed(1)}
-                </h2>
-                <span className="text-sm text-muted-foreground">/ 100</span>
-              </div>
-              <p className={`text-xs font-medium mt-1 ${getReputationColor(stats.reputation_score)}`}>
-                {getReputationLabel(stats.reputation_score)}
-              </p>
-            </div>
-
-            <div className="text-right">
-              <p className="text-xs text-muted-foreground/60 mb-1">Completion Rate</p>
-              <p className="text-2xl font-semibold text-foreground">
-                {stats.completion_rate.toFixed(1)}%
-              </p>
-            </div>
-          </div>
-
-          {/* Reputation breakdown */}
-          <div className="mt-4 pt-4 border-t border-border/30">
-            <div className="grid grid-cols-3 gap-4 text-xs">
-              <div>
-                <p className="text-muted-foreground/60 mb-1">Completion</p>
-                <p className="font-medium text-foreground">
-                  {(stats.completion_rate * 0.6).toFixed(1)} pts
-                </p>
-              </div>
-              <div>
-                <p className="text-muted-foreground/60 mb-1">Volume Bonus</p>
-                <p className="font-medium text-foreground">
-                  {Math.min(20, Math.floor(stats.completed_trades / 5)).toFixed(1)} pts
-                </p>
-              </div>
-              <div>
-                <p className="text-muted-foreground/60 mb-1">Speed Bonus</p>
-                <p className="font-medium text-foreground">
-                  {Math.max(0, 20 - (stats.avg_completion_time / 3600 * 0.83)).toFixed(1)} pts
-                </p>
-              </div>
-            </div>
+          <h1 className="text-lg font-semibold text-foreground mb-2">Merchant Profile</h1>
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-sm text-muted-foreground break-all">{params.pubkey}</span>
+            <CopyButton text={params.pubkey} />
+            <a href={solscanAccount(params.pubkey)} target="_blank" rel="noopener noreferrer"
+              className="p-1 rounded hover:bg-secondary transition-colors">
+              <ExternalLink size={12} className="text-muted-foreground" />
+            </a>
           </div>
         </div>
 
-        {/* Stats Grid */}
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
-          <div className="p-4 rounded-2xl bg-secondary/40 backdrop-blur-sm border border-border/30">
-            <div className="w-8 h-8 rounded-lg bg-secondary/60 border border-border/30 flex items-center justify-center mb-2">
-              <TrendingUp size={14} className="text-primary" />
+        {/* Stats grid */}
+        <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+          <div className="rounded-lg border border-border bg-card px-4 py-3">
+            <div className="flex items-center gap-2 mb-1">
+              <TrendingUp size={13} className="text-primary" />
+              <span className="text-xs text-muted-foreground">Total Trades</span>
             </div>
-            <p className="text-xl font-semibold text-foreground">
-              {stats.total_trades.toLocaleString()}
-            </p>
-            <p className="text-xs text-muted-foreground mt-0.5">Total Trades</p>
+            <p className="text-xl font-semibold text-foreground">{(stats.total_trades ?? 0).toLocaleString()}</p>
           </div>
 
-          <div className="p-4 rounded-2xl bg-secondary/40 backdrop-blur-sm border border-border/30">
-            <div className="w-8 h-8 rounded-lg bg-secondary/60 border border-border/30 flex items-center justify-center mb-2">
+          <div className="rounded-lg border border-border bg-card px-4 py-3">
+            <div className="flex items-center gap-2 mb-1">
               <span className="text-xs font-bold text-primary">$</span>
+              <span className="text-xs text-muted-foreground">Volume</span>
             </div>
-            <p className="text-xl font-semibold text-foreground">
-              ${formatAmount(stats.total_volume)}
-            </p>
-            <p className="text-xs text-muted-foreground mt-0.5">Total Volume</p>
+            <p className="text-xl font-semibold text-foreground">${formatAmount(stats.total_volume || '0')}</p>
           </div>
 
-          <div className="p-4 rounded-2xl bg-secondary/40 backdrop-blur-sm border border-border/30">
-            <div className="w-8 h-8 rounded-lg bg-secondary/60 border border-border/30 flex items-center justify-center mb-2">
-              <CheckCircle2 size={14} className="text-primary" />
+          <div className="rounded-lg border border-border bg-card px-4 py-3">
+            <div className="flex items-center gap-2 mb-1">
+              <CheckCircle2 size={13} className="text-emerald-500" />
+              <span className="text-xs text-muted-foreground">Completed</span>
             </div>
-            <p className="text-xl font-semibold text-foreground">
-              {stats.completed_trades.toLocaleString()}
-            </p>
-            <p className="text-xs text-muted-foreground mt-0.5">Completed</p>
+            <p className="text-xl font-semibold text-foreground">{completedTrades.toLocaleString()}</p>
           </div>
 
-          <div className="p-4 rounded-2xl bg-secondary/40 backdrop-blur-sm border border-border/30">
-            <div className="w-8 h-8 rounded-lg bg-secondary/60 border border-border/30 flex items-center justify-center mb-2">
-              <Clock size={14} className="text-primary" />
+          <div className="rounded-lg border border-border bg-card px-4 py-3">
+            <div className="flex items-center gap-2 mb-1">
+              <Clock size={13} className="text-primary" />
+              <span className="text-xs text-muted-foreground">Avg. Time</span>
             </div>
-            <p className="text-xl font-semibold text-foreground">
-              {Math.round(stats.avg_completion_time / 60)}m
-            </p>
-            <p className="text-xs text-muted-foreground mt-0.5">Avg. Time</p>
+            <p className="text-xl font-semibold text-foreground">{avgTime > 0 ? Math.round(avgTime / 60) : 0}m</p>
           </div>
         </div>
 
-        {/* Trade Breakdown */}
-        <div className="grid grid-cols-3 gap-3 mb-6">
-          <div className="p-3 rounded-xl bg-primary/5 border border-primary/10">
-            <p className="text-lg font-semibold text-primary">
-              {stats.completed_trades.toLocaleString()}
-            </p>
-            <p className="text-xs text-muted-foreground">Released</p>
+        {/* Reputation section */}
+        <div className="rounded-lg border border-border bg-card mb-4">
+          <div className="px-4 py-3 border-b border-border">
+            <h2 className="text-xs font-semibold text-foreground uppercase tracking-wider">Reputation</h2>
           </div>
-
-          <div className="p-3 rounded-xl bg-yellow-500/5 border border-yellow-500/10">
-            <p className="text-lg font-semibold text-yellow-500">
-              {stats.locked_trades.toLocaleString()}
-            </p>
-            <p className="text-xs text-muted-foreground">Locked</p>
-          </div>
-
-          <div className="p-3 rounded-xl bg-red-500/5 border border-red-500/10">
-            <p className="text-lg font-semibold text-red-500">
-              {stats.refunded_trades.toLocaleString()}
-            </p>
-            <p className="text-xs text-muted-foreground">Refunded</p>
-          </div>
-        </div>
-
-        {/* Recent Trades */}
-        <div className="mb-6">
-          <h3 className="text-sm font-semibold text-foreground mb-3">Recent Trades</h3>
-          <div className="space-y-3">
-            {trades.length === 0 ? (
-              <div className="text-center py-8">
-                <p className="text-sm text-muted-foreground">No trades found</p>
+          <div className="px-4 py-4">
+            <div className="flex items-center justify-between mb-3">
+              <div className="flex items-baseline gap-2">
+                <span className={`text-3xl font-semibold ${getReputationColor(reputationScore)}`}>
+                  {reputationScore.toFixed(1)}
+                </span>
+                <span className="text-sm text-muted-foreground">/ 100</span>
+                <span className={`text-xs font-medium ml-1 ${getReputationColor(reputationScore)}`}>
+                  {getReputationLabel(reputationScore)}
+                </span>
               </div>
-            ) : (
-              trades.map((trade) => (
-                <Link
-                  key={trade.id}
-                  href={`/trade/${trade.escrow_address}`}
-                  className="block p-4 rounded-2xl bg-secondary/40 backdrop-blur-sm border border-border/30 hover:border-border/50 transition-all group"
-                >
-                  <div className="flex items-start justify-between">
-                    <div className="flex-1">
-                      <div className="flex items-center gap-2 mb-2">
-                        <span className="text-sm font-mono font-medium text-foreground">
-                          {formatAddress(trade.escrow_address)}
-                        </span>
-                        <div className={`px-2 py-0.5 rounded-lg text-[10px] font-semibold border ${getStatusColor(trade.status)}`}>
-                          {trade.status ? trade.status.toUpperCase() : 'UNKNOWN'}
-                        </div>
-                      </div>
+              <span className="text-sm text-foreground font-medium">{completionRate.toFixed(1)}% completion</span>
+            </div>
 
-                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 text-xs">
-                        <div>
-                          <p className="text-muted-foreground/60 mb-0.5">Amount</p>
-                          <p className="font-medium text-foreground">${formatAmount(trade.amount)}</p>
-                        </div>
-                        <div>
-                          <p className="text-muted-foreground/60 mb-0.5">Buyer</p>
-                          <p className="font-mono font-medium text-foreground">
-                            {formatAddress(trade.buyer_pubkey || '')}
-                          </p>
-                        </div>
-                        <div>
-                          <p className="text-muted-foreground/60 mb-0.5">Created</p>
-                          <p className="font-medium text-foreground">{formatTime(trade.created_at)}</p>
-                        </div>
-                      </div>
-                    </div>
+            {/* Progress bar */}
+            <div className="w-full h-2 rounded-full bg-secondary mb-4">
+              <div
+                className={`h-full rounded-full transition-all ${getReputationBarColor(reputationScore)}`}
+                style={{ width: `${Math.min(100, reputationScore)}%` }}
+              />
+            </div>
 
-                    <ArrowUpRight size={16} className="text-muted-foreground group-hover:text-primary transition-colors mt-1" />
-                  </div>
-                </Link>
-              ))
-            )}
+            {/* Breakdown */}
+            <div className="grid grid-cols-3 gap-4 text-xs">
+              <div className="flex items-center justify-between p-2 rounded bg-secondary/50">
+                <span className="text-muted-foreground">Completion</span>
+                <span className="font-medium text-foreground">{completionPts.toFixed(1)} pts</span>
+              </div>
+              <div className="flex items-center justify-between p-2 rounded bg-secondary/50">
+                <span className="text-muted-foreground">Volume</span>
+                <span className="font-medium text-foreground">{volumePts.toFixed(1)} pts</span>
+              </div>
+              <div className="flex items-center justify-between p-2 rounded bg-secondary/50">
+                <span className="text-muted-foreground">Speed</span>
+                <span className="font-medium text-foreground">{speedPts.toFixed(1)} pts</span>
+              </div>
+            </div>
           </div>
+        </div>
+
+        {/* Trade breakdown */}
+        <div className="grid grid-cols-2 gap-3 mb-4">
+          <div className="rounded-lg border border-emerald-200 dark:border-emerald-500/20 bg-emerald-50 dark:bg-emerald-500/5 px-4 py-3">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 size={14} className="text-emerald-600 dark:text-emerald-400" />
+              <span className="text-lg font-semibold text-emerald-700 dark:text-emerald-400">{completedTrades.toLocaleString()}</span>
+            </div>
+            <p className="text-xs text-emerald-600 dark:text-emerald-400/70 mt-0.5">Completed</p>
+          </div>
+
+          <div className="rounded-lg border border-red-200 dark:border-red-500/20 bg-red-50 dark:bg-red-500/5 px-4 py-3">
+            <div className="flex items-center gap-2">
+              <XCircle size={14} className="text-red-600 dark:text-red-400" />
+              <span className="text-lg font-semibold text-red-700 dark:text-red-400">{(stats.cancelled_trades ?? 0).toLocaleString()}</span>
+            </div>
+            <p className="text-xs text-red-600 dark:text-red-400/70 mt-0.5">Cancelled</p>
+          </div>
+        </div>
+
+        {/* Recent Trades table */}
+        <div className="rounded-lg border border-border bg-card">
+          <div className="px-4 py-3 border-b border-border">
+            <h2 className="text-xs font-semibold text-foreground uppercase tracking-wider">Recent Trades</h2>
+          </div>
+          {trades.length === 0 ? (
+            <div className="text-center py-10">
+              <p className="text-sm text-muted-foreground">No trades found</p>
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs">
+                <thead>
+                  <tr className="border-b border-border">
+                    <th className="text-left px-4 py-2.5 text-muted-foreground font-medium">Escrow</th>
+                    <th className="text-left px-4 py-2.5 text-muted-foreground font-medium">Status</th>
+                    <th className="text-right px-4 py-2.5 text-muted-foreground font-medium">Amount</th>
+                    <th className="text-left px-4 py-2.5 text-muted-foreground font-medium">Buyer</th>
+                    <th className="text-right px-4 py-2.5 text-muted-foreground font-medium">Age</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {trades.map((trade) => (
+                    <tr key={trade.id} className="border-b border-border/50 last:border-0 hover:bg-card-hover transition-colors">
+                      <td className="px-4 py-2.5">
+                        <div className="flex items-center gap-1.5">
+                          <Link href={`/trade/${trade.escrow_address}`} className="font-mono text-muted-foreground hover:text-foreground hover:underline">
+                            {formatAddress(trade.escrow_address)}
+                          </Link>
+                          <CopyButton text={trade.escrow_address} />
+                        </div>
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <div className="flex items-center gap-1.5">
+                          <div className={`w-1.5 h-1.5 rounded-full ${getStatusDot(trade.status)}`} />
+                          <span className="capitalize text-foreground">{trade.status}</span>
+                        </div>
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono text-foreground">
+                        ${formatAmount(trade.amount)}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-muted-foreground">
+                        {trade.buyer_pubkey ? formatAddress(trade.buyer_pubkey) : '—'}
+                      </td>
+                      <td className="px-4 py-2.5 text-right text-muted-foreground">
+                        {formatTime(trade.created_at)}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       </div>
     </div>

@@ -8,28 +8,28 @@ export async function GET(
   try {
     const escrowAddress = params.escrow;
 
-    // Try V1 blockchain_trades first
+    // Try V1 trades first
     let result = await pool.query(
       `SELECT
-        "escrowAddress" as escrow_address,
-        "dealId" as deal_id,
-        "merchantPubkey" as merchant_pubkey,
-        "buyerPubkey" as buyer_pubkey,
-        "arbiterPubkey" as arbiter_pubkey,
-        "treasuryPubkey" as treasury_pubkey,
-        "mintAddress" as mint_address,
+        trade_pda as escrow_address,
+        trade_id as deal_id,
+        merchant as merchant_pubkey,
+        "user" as buyer_pubkey,
+        arbiter as arbiter_pubkey,
+        treasury as treasury_pubkey,
+        mint as mint_address,
         amount::text,
-        "feeBps" as fee_bps,
-        status,
-        "createdAt" as created_at,
-        "lockedAt" as locked_at,
-        "createdSlot"::text as created_slot,
-        "lockedSlot"::text as locked_slot,
-        "releasedSlot"::text as released_slot,
+        0 as fee_bps,
+        state as status,
+        created_at,
+        locked_at,
+        created_slot::text,
+        locked_slot::text,
+        released_slot::text,
         'v1' as protocol_version,
         NULL as lane_id,
-        signature as created_signature
-      FROM blockchain_trades WHERE "escrowAddress" = $1`,
+        created_signature
+      FROM trades WHERE trade_pda = $1`,
       [escrowAddress]
     );
 
@@ -37,28 +37,29 @@ export async function GET(
     if (result.rows.length === 0) {
       result = await pool.query(
         `SELECT
-          "tradePda" as escrow_address,
-          "tradeId"::text as deal_id,
-          "creatorWallet" as merchant_pubkey,
-          "counterpartyWallet" as buyer_pubkey,
+          trade_pda as escrow_address,
+          trade_id::text as deal_id,
+          creator_pubkey as merchant_pubkey,
+          counterparty_pubkey as buyer_pubkey,
           NULL as arbiter_pubkey,
           NULL as treasury_pubkey,
-          mint as mint_address,
+          mint_address,
           amount::text,
-          "feeBps" as fee_bps,
+          0 as fee_bps,
           status,
-          "createdAt" as created_at,
-          "lockedAt" as locked_at,
-          NULL as created_slot,
-          NULL as locked_slot,
-          NULL as released_slot,
+          created_at,
+          locked_at,
+          released_at,
+          created_slot::text,
+          locked_slot::text,
+          released_slot::text,
           'v2.2' as protocol_version,
-          "laneId" as lane_id,
-          "matchTxSignature" as created_signature,
-          "lockTxSignature" as locked_signature,
-          "releaseTxSignature" as released_signature,
-          "refundTxSignature" as refunded_signature
-        FROM v2_trades WHERE "tradePda" = $1`,
+          lane_id,
+          created_signature,
+          locked_signature,
+          released_signature,
+          refunded_signature
+        FROM v2_trades WHERE trade_pda = $1`,
         [escrowAddress]
       );
     }

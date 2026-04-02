@@ -24,7 +24,8 @@ const V2_IDL = JSON.parse(fs.readFileSync(v2IdlPath, 'utf-8'));
 const V1_PROGRAM_ID = new PublicKey('HZ9ZSXtebTKYGRR7ZNsetroAT7Kh8ymKExcf5FF9dLNq');
 const V2_PROGRAM_ID = new PublicKey('6AG4ccUtM1YPcVmkMrMTuhjEtY8E7p5qwT4nud6mea87');
 const RPC_URL = process.env.SOLANA_RPC_URL || 'https://api.devnet.solana.com';
-const POLL_INTERVAL = 60000; // 60 seconds (1 minute) - reduced to avoid rate limits
+const POLL_INTERVAL = 15000; // 15 seconds for forward polling (new txs)
+const BACKFILL_INTERVAL = 60000; // 60 seconds for backfill (historical txs)
 
 // PostgreSQL connection - prefer DATABASE_URL if available
 const pool = process.env.DATABASE_URL
@@ -82,10 +83,16 @@ interface Trade {
 
 class BlipScanIndexer {
   private connection: Connection;
-  private v1LastProcessedSignature: string | null = null;
-  private v1LastProcessedSlot: number = 0;
-  private v2LastProcessedSignature: string | null = null;
-  private v2LastProcessedSlot: number = 0;
+  // Backfill cursors (going backwards in time)
+  private v1BackfillSignature: string | null = null;
+  private v1BackfillSlot: number = 0;
+  private v2BackfillSignature: string | null = null;
+  private v2BackfillSlot: number = 0;
+  // Forward cursors (newest seen, for catching new txs)
+  private v1NewestSignature: string | null = null;
+  private v2NewestSignature: string | null = null;
+  private v1BackfillDone: boolean = false;
+  private v2BackfillDone: boolean = false;
   private v1Coder: BorshAccountsCoder;
   private v2Coder: BorshAccountsCoder | null = null;
 
@@ -108,84 +115,224 @@ class BlipScanIndexer {
     console.log(`🔗 V1 Program: ${V1_PROGRAM_ID.toString()}`);
     console.log(`🔗 V2 Program: ${V2_PROGRAM_ID.toString()}`);
 
-    // Load last cursors
+    // Load cursors
     await this.loadCursors();
 
-    // Start polling both programs
+    // One-time repair: backfill missing counterparties from on-chain
+    await this.repairMissingCounterparties();
+
+    // Start forward polling (new txs, every 15s) and backfill (old txs, every 60s)
     this.poll();
+    this.backfill();
+  }
+
+  private async repairMissingCounterparties() {
+    console.log('🔧 Checking for trades with missing counterparties...');
+
+    // V2 trades with null counterparty but status locked/released
+    const v2Rows = await pool.query(
+      `SELECT trade_pda FROM v2_trades WHERE counterparty_pubkey IS NULL AND status IN ('locked', 'released', 'refunded')`
+    );
+    for (const row of v2Rows.rows) {
+      try {
+        const accountInfo = await this.connection.getAccountInfo(new PublicKey(row.trade_pda));
+        if (!accountInfo) continue;
+        let trade;
+        if (this.v2Coder) {
+          try { trade = this.v2Coder.decode('Trade', accountInfo.data); } catch { trade = this.parseV2TradeAccount(accountInfo.data); }
+        } else {
+          trade = this.parseV2TradeAccount(accountInfo.data);
+        }
+        if (trade && trade.counterparty.toString() !== PublicKey.default.toString()) {
+          await pool.query('UPDATE v2_trades SET counterparty_pubkey = $1, updated_at = NOW() WHERE trade_pda = $2', [trade.counterparty.toString(), row.trade_pda]);
+          console.log(`  🔧 Fixed V2 counterparty for ${row.trade_pda.slice(0, 8)}... → ${trade.counterparty.toString().slice(0, 8)}...`);
+        }
+      } catch (err) {
+        console.error(`  ⚠️ Could not repair ${row.trade_pda}:`, err);
+      }
+    }
+
+    // V1 trades with null user but status Locked/Released
+    const v1Rows = await pool.query(
+      `SELECT trade_pda FROM trades WHERE "user" IS NULL AND state IN ('Locked', 'Released', 'Refunded')`
+    );
+    for (const row of v1Rows.rows) {
+      try {
+        const accountInfo = await this.connection.getAccountInfo(new PublicKey(row.trade_pda));
+        if (!accountInfo) continue;
+        const escrow = await this.parseEscrowAccount(accountInfo.data);
+        if (escrow.taker && escrow.taker !== PublicKey.default.toString()) {
+          await pool.query('UPDATE trades SET "user" = $1, updated_at = NOW() WHERE trade_pda = $2', [escrow.taker, row.trade_pda]);
+          console.log(`  🔧 Fixed V1 taker for ${row.trade_pda.slice(0, 8)}... → ${escrow.taker.slice(0, 8)}...`);
+        }
+      } catch (err) {
+        console.error(`  ⚠️ Could not repair ${row.trade_pda}:`, err);
+      }
+    }
+
+    const total = v2Rows.rows.length + v1Rows.rows.length;
+    if (total === 0) {
+      console.log('  ✅ No missing counterparties found');
+    } else {
+      console.log(`  ✅ Repair check complete (${total} trades checked)`);
+    }
   }
 
   private async loadCursors() {
-    // Load V1 cursor (using camelCase column names for Prisma compatibility)
+    // Load V1 backfill cursor
     const v1Result = await pool.query(
-      'SELECT "lastProcessedSignature", "lastProcessedSlot" FROM indexer_cursor WHERE "programId" = $1',
+      'SELECT last_processed_signature, last_processed_slot FROM indexer_cursor WHERE program_id = $1',
       [V1_PROGRAM_ID.toString()]
     );
 
     if (v1Result.rows.length > 0) {
-      this.v1LastProcessedSignature = v1Result.rows[0].lastProcessedSignature;
-      this.v1LastProcessedSlot = v1Result.rows[0].lastProcessedSlot || 0;
-      console.log(`📍 V1 resuming from slot ${this.v1LastProcessedSlot}`);
+      this.v1BackfillSignature = v1Result.rows[0].last_processed_signature;
+      this.v1BackfillSlot = v1Result.rows[0].last_processed_slot || 0;
+      console.log(`📍 V1 backfill cursor at slot ${this.v1BackfillSlot}`);
     } else {
-      // Initialize cursor for V1 if not exists
       await pool.query(
-        'INSERT INTO indexer_cursor ("programId", "lastProcessedSlot") VALUES ($1, 0) ON CONFLICT DO NOTHING',
+        'INSERT INTO indexer_cursor (program_id, last_processed_slot) VALUES ($1, 0) ON CONFLICT DO NOTHING',
         [V1_PROGRAM_ID.toString()]
       );
     }
 
-    // Load V2 cursor
+    // Load V2 backfill cursor
     const v2Result = await pool.query(
-      'SELECT "lastProcessedSignature", "lastProcessedSlot" FROM indexer_cursor WHERE "programId" = $1',
+      'SELECT last_processed_signature, last_processed_slot FROM indexer_cursor WHERE program_id = $1',
       [V2_PROGRAM_ID.toString()]
     );
 
     if (v2Result.rows.length > 0) {
-      this.v2LastProcessedSignature = v2Result.rows[0].lastProcessedSignature;
-      this.v2LastProcessedSlot = v2Result.rows[0].lastProcessedSlot || 0;
-      console.log(`📍 V2 resuming from slot ${this.v2LastProcessedSlot}`);
+      this.v2BackfillSignature = v2Result.rows[0].last_processed_signature;
+      this.v2BackfillSlot = v2Result.rows[0].last_processed_slot || 0;
+      console.log(`📍 V2 backfill cursor at slot ${this.v2BackfillSlot}`);
     } else {
-      // Initialize cursor for V2 if not exists
       await pool.query(
-        'INSERT INTO indexer_cursor ("programId", "lastProcessedSlot") VALUES ($1, 0) ON CONFLICT DO NOTHING',
+        'INSERT INTO indexer_cursor (program_id, last_processed_slot) VALUES ($1, 0) ON CONFLICT DO NOTHING',
         [V2_PROGRAM_ID.toString()]
       );
+    }
+
+    // Load newest signatures from DB (most recent tx we've seen per program)
+    const v1Newest = await pool.query(
+      `SELECT signature FROM transactions WHERE program_id = $1 ORDER BY block_time DESC LIMIT 1`,
+      [V1_PROGRAM_ID.toString()]
+    );
+    if (v1Newest.rows.length > 0) {
+      this.v1NewestSignature = v1Newest.rows[0].signature;
+      console.log(`📍 V1 newest sig: ${this.v1NewestSignature?.slice(0, 8)}...`);
+    }
+
+    const v2Newest = await pool.query(
+      `SELECT signature FROM transactions WHERE program_id = $1 ORDER BY block_time DESC LIMIT 1`,
+      [V2_PROGRAM_ID.toString()]
+    );
+    if (v2Newest.rows.length > 0) {
+      this.v2NewestSignature = v2Newest.rows[0].signature;
+      console.log(`📍 V2 newest sig: ${this.v2NewestSignature?.slice(0, 8)}...`);
     }
   }
 
   private async poll() {
+    // Forward poll: catch NEW transactions (runs every 15s)
     try {
       await Promise.all([
-        this.fetchAndIndexTransactions(V1_PROGRAM_ID, 'v1'),
-        this.fetchAndIndexTransactions(V2_PROGRAM_ID, 'v2.2'),
+        this.fetchNewTransactions(V1_PROGRAM_ID, 'v1'),
+        this.fetchNewTransactions(V2_PROGRAM_ID, 'v2.2'),
       ]);
     } catch (error) {
-      console.error('❌ Error polling:', error);
+      console.error('❌ Error forward polling:', error);
     }
 
     setTimeout(() => this.poll(), POLL_INTERVAL);
   }
 
-  private async fetchAndIndexTransactions(programId: PublicKey, version: string) {
-    const isV1 = version === 'v1';
-    const lastSignature = isV1 ? this.v1LastProcessedSignature : this.v2LastProcessedSignature;
+  private async backfill() {
+    // Backfill: catch OLDER transactions we haven't seen yet
+    try {
+      if (!this.v1BackfillDone) await this.fetchOlderTransactions(V1_PROGRAM_ID, 'v1');
+      if (!this.v2BackfillDone) await this.fetchOlderTransactions(V2_PROGRAM_ID, 'v2.2');
+    } catch (error) {
+      console.error('❌ Error backfilling:', error);
+    }
 
-    // Get signatures for program
+    if (!this.v1BackfillDone || !this.v2BackfillDone) {
+      setTimeout(() => this.backfill(), BACKFILL_INTERVAL);
+    } else {
+      console.log('✅ Backfill complete for all programs');
+    }
+  }
+
+  // Forward: get transactions NEWER than our newest known signature
+  private async fetchNewTransactions(programId: PublicKey, version: string) {
+    const isV1 = version === 'v1';
+    const newestSig = isV1 ? this.v1NewestSignature : this.v2NewestSignature;
+
     const signatures = await this.connection.getSignaturesForAddress(
       programId,
       {
         limit: 50,
-        before: lastSignature || undefined,
+        ...(newestSig ? { until: newestSig } : {}),
+      }
+    );
+
+    if (signatures.length === 0) return;
+
+    console.log(`📥 [${version}] ${signatures.length} new transactions`);
+
+    // signatures come newest-first, process oldest-first
+    for (const sig of [...signatures].reverse()) {
+      try {
+        await this.processTransaction(sig.signature, sig.slot, sig.blockTime || null, programId, version);
+      } catch (error) {
+        console.error(`[${version}] Error processing ${sig.signature}:`, error);
+      }
+    }
+
+    // Update newest cursor (signatures[0] is the most recent)
+    const newest = signatures[0];
+    if (isV1) {
+      this.v1NewestSignature = newest.signature;
+    } else {
+      this.v2NewestSignature = newest.signature;
+    }
+
+    // Also set backfill cursor if we don't have one yet
+    if (!isV1 && !this.v2BackfillSignature) {
+      const oldest = signatures[signatures.length - 1];
+      this.v2BackfillSignature = oldest.signature;
+      this.v2BackfillSlot = oldest.slot;
+    }
+    if (isV1 && !this.v1BackfillSignature) {
+      const oldest = signatures[signatures.length - 1];
+      this.v1BackfillSignature = oldest.signature;
+      this.v1BackfillSlot = oldest.slot;
+    }
+  }
+
+  // Backward: get transactions OLDER than our backfill cursor
+  private async fetchOlderTransactions(programId: PublicKey, version: string) {
+    const isV1 = version === 'v1';
+    const backfillSig = isV1 ? this.v1BackfillSignature : this.v2BackfillSignature;
+
+    const signatures = await this.connection.getSignaturesForAddress(
+      programId,
+      {
+        limit: 50,
+        before: backfillSig || undefined,
       }
     );
 
     if (signatures.length === 0) {
+      if (isV1) this.v1BackfillDone = true;
+      else this.v2BackfillDone = true;
+      console.log(`✅ [${version}] Backfill complete`);
       return;
     }
 
-    console.log(`📥 [${version}] Found ${signatures.length} new transactions`);
+    console.log(`📥 [${version}] Backfilling ${signatures.length} older transactions`);
 
-    // Process in reverse (oldest first)
+    // Process oldest-first
     for (const sig of signatures.reverse()) {
       try {
         await this.processTransaction(sig.signature, sig.slot, sig.blockTime || null, programId, version);
@@ -194,19 +341,19 @@ class BlipScanIndexer {
       }
     }
 
-    // Update cursor
-    const latest = signatures[0];
+    // Update backfill cursor (after reverse, signatures[0] is oldest = deepest reached)
+    const oldest = signatures[0];
     if (isV1) {
-      this.v1LastProcessedSignature = latest.signature;
-      this.v1LastProcessedSlot = latest.slot;
+      this.v1BackfillSignature = oldest.signature;
+      this.v1BackfillSlot = oldest.slot;
     } else {
-      this.v2LastProcessedSignature = latest.signature;
-      this.v2LastProcessedSlot = latest.slot;
+      this.v2BackfillSignature = oldest.signature;
+      this.v2BackfillSlot = oldest.slot;
     }
 
     await pool.query(
-      'UPDATE indexer_cursor SET "lastProcessedSignature" = $1, "lastProcessedSlot" = $2, "lastIndexedAt" = NOW() WHERE "programId" = $3',
-      [latest.signature, latest.slot, programId.toString()]
+      'UPDATE indexer_cursor SET last_processed_signature = $1, last_processed_slot = $2, last_indexed_at = NOW() WHERE program_id = $3',
+      [oldest.signature, oldest.slot, programId.toString()]
     );
   }
 
@@ -231,10 +378,13 @@ class BlipScanIndexer {
 
     console.log(`  📝 [${version}] ${instructionType.toUpperCase()} - ${signature.slice(0, 8)}...`);
 
+    let tradePda: string | null = null;
+
     if (version === 'v1') {
       // V1: Extract escrow address
       const escrowAddress = await this.extractEscrowAddress(tx, programId);
       if (!escrowAddress) return;
+      tradePda = escrowAddress;
 
       switch (instructionType) {
         case 'create_escrow':
@@ -254,11 +404,14 @@ class BlipScanIndexer {
       // V2: Handle lane operations (don't need trade address)
       if (instructionType === 'create_lane' || instructionType === 'fund_lane' || instructionType === 'withdraw_lane') {
         await this.handleV2LaneOperation(signature, slot, timestamp, instructionType, tx);
+        // Record lane tx too
+        await this.recordTransaction(programId.toString(), version, signature, instructionType, null, slot, timestamp);
         return;
       }
 
       // V2: Extract trade address for trade operations
       const tradeAddress = await this.extractV2TradeAddress(tx, programId);
+      tradePda = tradeAddress;
 
       switch (instructionType) {
         case 'create_trade':
@@ -275,10 +428,25 @@ class BlipScanIndexer {
           break;
         case 'match_offer':
         case 'match_offer_lane':
-          // These create a trade atomically - handle like create_trade
           if (tradeAddress) await this.handleV2MatchOffer(signature, tradeAddress, slot, timestamp, version, tx, instructionType);
           break;
       }
+    }
+
+    // Record every transaction in the unified feed
+    await this.recordTransaction(programId.toString(), version, signature, instructionType, tradePda, slot, timestamp);
+  }
+
+  private async recordTransaction(programId: string, version: string, signature: string, instructionType: string, tradePda: string | null, slot: number, blockTime: Date) {
+    try {
+      await pool.query(
+        `INSERT INTO transactions (program_id, version, signature, instruction_type, trade_pda, slot, block_time)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (signature) DO NOTHING`,
+        [programId, version === 'v2.2' ? 'v2' : version, signature, instructionType, tradePda, slot, blockTime]
+      );
+    } catch (error) {
+      // Non-critical, don't fail the main flow
     }
   }
 
@@ -331,9 +499,10 @@ class BlipScanIndexer {
     return null;
   }
 
+  // Trade account discriminator: sha256("account:Trade")[0..8]
+  private static TRADE_DISCRIMINATOR = Buffer.from([0x84, 0x8b, 0x7b, 0x1f, 0x9d, 0xc4, 0xf4, 0xbe]);
+
   private async extractV2TradeAddress(tx: any, programId: PublicKey): Promise<string | null> {
-    // The V2 Trade account discriminator can be calculated from "Trade"
-    // Use anchor's discriminator calculation
     const accounts = tx.transaction.message.accountKeys;
 
     for (const account of accounts) {
@@ -342,20 +511,10 @@ class BlipScanIndexer {
         const accountInfo = await this.connection.getAccountInfo(new PublicKey(pubkey));
 
         if (accountInfo && accountInfo.owner.toString() === programId.toString()) {
-          // Try to decode as Trade account
-          if (this.v2Coder) {
-            try {
-              const decoded = this.v2Coder.decode('Trade', accountInfo.data);
-              if (decoded) {
-                return pubkey;
-              }
-            } catch {
-              // Not a Trade account, continue
-            }
-          } else {
-            // Without coder, we need to check account size
-            // Trade account is: 8 (discriminator) + 32 (creator) + 32 (counterparty) + 8 (tradeId) + 32 (mint) + 8 (amount) + 1 (status) + 2 (feeBps) + 1 (escrowBump) + 1 (bump) + 8 (createdAt) + 8 (lockedAt) + 8 (settledAt) + 1 (side) = 150 bytes
-            if (accountInfo.data.length === 150) {
+          // Check 8-byte Anchor discriminator to identify Trade accounts
+          if (accountInfo.data.length >= 150) {
+            const disc = accountInfo.data.slice(0, 8);
+            if (Buffer.from(disc).equals(BlipScanIndexer.TRADE_DISCRIMINATOR)) {
               return pubkey;
             }
           }
@@ -381,36 +540,34 @@ class BlipScanIndexer {
       // Parse escrow data (simplified - in production use Anchor deserialization)
       const escrow = await this.parseEscrowAccount(accountInfo.data);
 
-      // Insert trade into blockchain_trades table (Prisma schema)
+      // Insert trade into trades table (snake_case schema)
       const result = await pool.query(
-        `INSERT INTO blockchain_trades (
-          id, "escrowAddress", "dealId", signature,
-          "merchantPubkey", "buyerPubkey", "arbiterPubkey", "treasuryPubkey",
-          "mintAddress", amount, "feeBps",
-          status, "createdSlot", "createdAt", "updatedAt"
-        ) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
-        ON CONFLICT ("escrowAddress") DO NOTHING
-        RETURNING id`,
+        `INSERT INTO trades (
+          trade_pda, trade_id, merchant, "user", arbiter, treasury,
+          mint, amount, fee_amount, state, created_slot, created_at, created_signature
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        ON CONFLICT (trade_pda) DO NOTHING
+        RETURNING trade_pda`,
         [
           escrowAddress,
-          escrow.dealId,
-          signature,
+          escrow.dealId || '',
           escrow.maker,
           escrow.taker === PublicKey.default.toString() ? null : escrow.taker,
           escrow.arbiter,
           escrow.treasury,
           escrow.mint,
           escrow.amount.toString(),
-          escrow.feeBps,
-          'funded',
+          0,
+          'Funded',
           slot,
           timestamp,
+          signature,
         ]
       );
 
       if (result.rows.length > 0) {
-        // Insert event with the new trade ID
-        await this.insertEvent(escrowAddress, 'created', signature, slot, timestamp, result.rows[0].id);
+        // Insert event
+        await this.insertEvent(escrowAddress, 'created', signature, slot, timestamp);
         console.log(`    ✅ Trade created: ${escrow.amount} tokens`);
       }
     } catch (error) {
@@ -426,17 +583,14 @@ class BlipScanIndexer {
       const escrow = await this.parseEscrowAccount(accountInfo.data);
 
       await pool.query(
-        `UPDATE blockchain_trades
-        SET status = 'locked', "buyerPubkey" = $1, "lockedSlot" = $2, "lockedAt" = $3, "updatedAt" = NOW()
-        WHERE "escrowAddress" = $4`,
-        [escrow.taker, slot, timestamp, escrowAddress]
+        `UPDATE trades
+        SET state = 'Locked', "user" = $1, locked_slot = $2, locked_at = $3, locked_signature = $4, updated_at = NOW()
+        WHERE trade_pda = $5`,
+        [escrow.taker, slot, timestamp, signature, escrowAddress]
       );
 
-      const tradeResult = await pool.query('SELECT id FROM blockchain_trades WHERE "escrowAddress" = $1', [escrowAddress]);
-      if (tradeResult.rows.length > 0) {
-        await this.insertEvent(escrowAddress, 'locked', signature, slot, timestamp, tradeResult.rows[0].id);
-        console.log(`    ✅ Trade locked by ${escrow.taker.slice(0, 8)}...`);
-      }
+      await this.insertEvent(escrowAddress, 'locked', signature, slot, timestamp);
+      console.log(`    ✅ Trade locked by ${escrow.taker.slice(0, 8)}...`);
     } catch (error) {
       console.error('  ❌ Error handling lock_for_taker:', error);
     }
@@ -444,18 +598,29 @@ class BlipScanIndexer {
 
   private async handleReleaseToTaker(signature: string, escrowAddress: string, slot: number, timestamp: Date) {
     try {
+      // Re-read account to get taker in case we missed the lock tx
+      let taker: string | null = null;
+      const accountInfo = await this.connection.getAccountInfo(new PublicKey(escrowAddress));
+      if (accountInfo) {
+        try {
+          const escrow = await this.parseEscrowAccount(accountInfo.data);
+          if (escrow.taker && escrow.taker !== PublicKey.default.toString()) {
+            taker = escrow.taker;
+          }
+        } catch {}
+      }
+
       await pool.query(
-        `UPDATE blockchain_trades
-        SET status = 'released', "releasedSlot" = $1, "releasedAt" = $2, "updatedAt" = NOW()
-        WHERE "escrowAddress" = $3`,
-        [slot, timestamp, escrowAddress]
+        `UPDATE trades
+        SET state = 'Released', released_slot = $1, released_signature = $2,
+            "user" = COALESCE($3, "user"),
+            updated_at = NOW()
+        WHERE trade_pda = $4`,
+        [slot, signature, taker, escrowAddress]
       );
 
-      const tradeResult = await pool.query('SELECT id FROM blockchain_trades WHERE "escrowAddress" = $1', [escrowAddress]);
-      if (tradeResult.rows.length > 0) {
-        await this.insertEvent(escrowAddress, 'released', signature, slot, timestamp, tradeResult.rows[0].id);
-        console.log(`    ✅ Trade released`);
-      }
+      await this.insertEvent(escrowAddress, 'released', signature, slot, timestamp);
+      console.log(`    ✅ Trade released${taker ? ` (taker: ${taker.slice(0, 8)}...)` : ''}`);
     } catch (error) {
       console.error('  ❌ Error handling release_to_taker:', error);
     }
@@ -464,17 +629,14 @@ class BlipScanIndexer {
   private async handleRefundToMaker(signature: string, escrowAddress: string, slot: number, timestamp: Date) {
     try {
       await pool.query(
-        `UPDATE blockchain_trades
-        SET status = 'refunded', "updatedAt" = NOW()
-        WHERE "escrowAddress" = $1`,
-        [escrowAddress]
+        `UPDATE trades
+        SET state = 'Refunded', refunded_signature = $1, updated_at = NOW()
+        WHERE trade_pda = $2`,
+        [signature, escrowAddress]
       );
 
-      const tradeResult = await pool.query('SELECT id FROM blockchain_trades WHERE "escrowAddress" = $1', [escrowAddress]);
-      if (tradeResult.rows.length > 0) {
-        await this.insertEvent(escrowAddress, 'refunded', signature, slot, timestamp, tradeResult.rows[0].id);
-        console.log(`    ✅ Trade refunded`);
-      }
+      await this.insertEvent(escrowAddress, 'refunded', signature, slot, timestamp);
+      console.log(`    ✅ Trade refunded`);
     } catch (error) {
       console.error('  ❌ Error handling refund_to_maker:', error);
     }
@@ -515,23 +677,15 @@ class BlipScanIndexer {
     return result;
   }
 
+  // Status enum: Created(0), Funded(1), Locked(2), PaymentSent(3), Disputed(4), Released(5), Refunded(6)
+  private static V2_STATUS_MAP = ['created', 'funded', 'locked', 'payment_sent', 'disputed', 'released', 'refunded'];
+
   private parseV2TradeAccount(data: Buffer): any {
-    // Manual parsing if coder is unavailable
-    // Trade struct layout:
-    // 8 bytes: discriminator
-    // 32 bytes: creator (PublicKey)
-    // 32 bytes: counterparty (PublicKey)
-    // 8 bytes: tradeId (u64)
-    // 32 bytes: mint (PublicKey)
-    // 8 bytes: amount (u64)
-    // 1 byte: status enum
-    // 2 bytes: feeBps (u16)
-    // 1 byte: escrowBump
-    // 1 byte: bump
-    // 8 bytes: createdAt (i64)
-    // 8 bytes: lockedAt (i64)
-    // 8 bytes: settledAt (i64)
-    // 1 byte: side enum
+    // Trade struct layout (206 bytes total):
+    // 8: discriminator, 32: creator, 32: counterparty, 8: tradeId, 32: mint,
+    // 8: amount, 1: status, 2: feeBps, 1: escrowBump, 1: bump,
+    // 8: createdAt, 8: lockedAt, 8: settledAt, 1: side,
+    // 8: expiresAt, 8: paymentConfirmedAt, 8: disputedAt, 32: disputeInitiator
 
     let offset = 8; // Skip discriminator
 
@@ -556,14 +710,17 @@ class BlipScanIndexer {
     const feeBps = data.readUInt16LE(offset);
     offset += 2;
 
+    const statusStr = BlipScanIndexer.V2_STATUS_MAP[statusByte] || 'unknown';
+
     return {
       creator,
       counterparty,
       tradeId,
       mint,
       amount,
-      status: { [statusByte]: {} }, // 0=Created, 1=Locked, 2=Released, 3=Refunded
+      status: { [statusStr]: {} },
       feeBps,
+      statusStr,
     };
   }
 
@@ -603,34 +760,38 @@ class BlipScanIndexer {
       // was created with an offer that has a laneId
       // For now, set to 0 and will be updated on lock if lane is used
 
-      // Convert status
-      const statusMap = ['funded', 'locked', 'released', 'refunded'];
-      const statusKey = Object.keys(trade.status || {})[0] || '0';
-      const statusIndex = statusKey === 'created' ? 0 : statusKey === 'locked' ? 1 : statusKey === 'released' ? 2 : statusKey === 'refunded' ? 3 : 0;
-      const statusStr = statusMap[statusIndex] || 'funded';
+      // Convert status - use direct statusStr from manual parser, or derive from Anchor coder output
+      let statusStr: string;
+      if (trade.statusStr) {
+        statusStr = trade.statusStr;
+      } else {
+        const statusKey = Object.keys(trade.status || {})[0] || 'created';
+        statusStr = statusKey.toLowerCase();
+      }
+      // Map 'created' to 'funded' for display (on-chain Created = just created, Funded = escrow deposited)
+      if (statusStr === 'created') statusStr = 'funded';
 
-      // Insert trade into v2_trades table (Prisma schema)
+      // Insert trade into v2_trades table (snake_case schema)
       const result = await pool.query(
         `INSERT INTO v2_trades (
-          id, "tradePda", "tradeId", "creatorWallet", "counterpartyWallet",
-          mint, amount, side, status, "laneId", "feeBps",
-          "matchTxSignature", "createdAt"
-        ) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-        ON CONFLICT ("tradePda") DO NOTHING
+          program_id, trade_pda, trade_id, creator_pubkey, counterparty_pubkey,
+          mint_address, amount, status, lane_id, created_slot, created_at, created_signature
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        ON CONFLICT (trade_pda) DO UPDATE SET created_signature = EXCLUDED.created_signature
         RETURNING id`,
         [
+          V2_PROGRAM_ID.toString(),
           tradeAddress,
           parseInt(trade.tradeId.toString()),
           trade.creator.toString(),
           trade.counterparty.toString() === PublicKey.default.toString() ? null : trade.counterparty.toString(),
           trade.mint.toString(),
           trade.amount.toString(),
-          'buy', // Default side, will be updated from event data if available
           statusStr,
           laneId,
-          trade.feeBps,
-          signature,
+          0, // created_slot - will be updated if available
           timestamp,
+          signature,
         ]
       );
 
@@ -676,12 +837,12 @@ class BlipScanIndexer {
 
       await pool.query(
         `UPDATE v2_trades
-        SET status = 'locked', "counterpartyWallet" = $1, "lockedAt" = $2, "lockTxSignature" = $3, "laneId" = $4
-        WHERE "tradePda" = $5`,
-        [trade.counterparty.toString(), timestamp, signature, laneId, tradeAddress]
+        SET status = 'locked', counterparty_pubkey = $1, locked_at = $2, lane_id = $3, locked_signature = $4, updated_at = NOW()
+        WHERE trade_pda = $5`,
+        [trade.counterparty.toString(), timestamp, laneId, signature, tradeAddress]
       );
 
-      const tradeResult = await pool.query('SELECT id FROM v2_trades WHERE "tradePda" = $1', [tradeAddress]);
+      const tradeResult = await pool.query('SELECT id FROM v2_trades WHERE trade_pda = $1', [tradeAddress]);
       if (tradeResult.rows.length > 0) {
         console.log(`    ✅ [v2.2] Trade locked by ${trade.counterparty.toString().slice(0, 8)}... (lane: ${laneId})`);
       }
@@ -692,17 +853,31 @@ class BlipScanIndexer {
 
   private async handleV2ReleaseEscrow(signature: string, tradeAddress: string, slot: number, timestamp: Date) {
     try {
+      // Re-read account to get counterparty in case we missed the lock tx
+      const accountInfo = await this.connection.getAccountInfo(new PublicKey(tradeAddress));
+      let counterparty: string | null = null;
+      if (accountInfo) {
+        let trade;
+        if (this.v2Coder) {
+          try { trade = this.v2Coder.decode('Trade', accountInfo.data); } catch { trade = this.parseV2TradeAccount(accountInfo.data); }
+        } else {
+          trade = this.parseV2TradeAccount(accountInfo.data);
+        }
+        if (trade && trade.counterparty.toString() !== PublicKey.default.toString()) {
+          counterparty = trade.counterparty.toString();
+        }
+      }
+
       await pool.query(
         `UPDATE v2_trades
-        SET status = 'released', "settledAt" = $1, "releaseTxSignature" = $2
-        WHERE "tradePda" = $3`,
-        [timestamp, signature, tradeAddress]
+        SET status = 'released', released_at = $1, released_signature = $2,
+            counterparty_pubkey = COALESCE($3, counterparty_pubkey),
+            updated_at = NOW()
+        WHERE trade_pda = $4`,
+        [timestamp, signature, counterparty, tradeAddress]
       );
 
-      const tradeResult = await pool.query('SELECT id FROM v2_trades WHERE "tradePda" = $1', [tradeAddress]);
-      if (tradeResult.rows.length > 0) {
-        console.log(`    ✅ [v2.2] Trade released`);
-      }
+      console.log(`    ✅ [v2.2] Trade released${counterparty ? ` (counterparty: ${counterparty.slice(0, 8)}...)` : ''}`);
     } catch (error) {
       console.error('  ❌ Error handling v2 release_escrow:', error);
     }
@@ -710,17 +885,31 @@ class BlipScanIndexer {
 
   private async handleV2RefundEscrow(signature: string, tradeAddress: string, slot: number, timestamp: Date) {
     try {
+      // Re-read account to get counterparty in case we missed the lock tx
+      const accountInfo = await this.connection.getAccountInfo(new PublicKey(tradeAddress));
+      let counterparty: string | null = null;
+      if (accountInfo) {
+        let trade;
+        if (this.v2Coder) {
+          try { trade = this.v2Coder.decode('Trade', accountInfo.data); } catch { trade = this.parseV2TradeAccount(accountInfo.data); }
+        } else {
+          trade = this.parseV2TradeAccount(accountInfo.data);
+        }
+        if (trade && trade.counterparty.toString() !== PublicKey.default.toString()) {
+          counterparty = trade.counterparty.toString();
+        }
+      }
+
       await pool.query(
         `UPDATE v2_trades
-        SET status = 'refunded', "refundTxSignature" = $1
-        WHERE "tradePda" = $2`,
-        [signature, tradeAddress]
+        SET status = 'refunded', refunded_signature = $1,
+            counterparty_pubkey = COALESCE($2, counterparty_pubkey),
+            updated_at = NOW()
+        WHERE trade_pda = $3`,
+        [signature, counterparty, tradeAddress]
       );
 
-      const tradeResult = await pool.query('SELECT id FROM v2_trades WHERE "tradePda" = $1', [tradeAddress]);
-      if (tradeResult.rows.length > 0) {
-        console.log(`    ✅ [v2.2] Trade refunded`);
-      }
+      console.log(`    ✅ [v2.2] Trade refunded${counterparty ? ` (counterparty: ${counterparty.slice(0, 8)}...)` : ''}`);
     } catch (error) {
       console.error('  ❌ Error handling v2 refund_escrow:', error);
     }
@@ -762,27 +951,26 @@ class BlipScanIndexer {
       // Status is already 'locked' for matched offers
       const result = await pool.query(
         `INSERT INTO v2_trades (
-          id, "tradePda", "tradeId", "creatorWallet", "counterpartyWallet",
-          mint, amount, side, status, "laneId", "feeBps",
-          "matchTxSignature", "createdAt", "lockedAt"
-        ) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, $7, 'locked', $8, $9, $10, $11, $11)
-        ON CONFLICT ("tradePda") DO UPDATE SET
+          program_id, trade_pda, trade_id, creator_pubkey, counterparty_pubkey,
+          mint_address, amount, status, lane_id, created_slot, created_at, locked_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, 'locked', $8, $9, $10, $10)
+        ON CONFLICT (trade_pda) DO UPDATE SET
           status = 'locked',
-          "counterpartyWallet" = EXCLUDED."counterpartyWallet",
-          "lockedAt" = EXCLUDED."lockedAt",
-          "laneId" = EXCLUDED."laneId"
+          counterparty_pubkey = EXCLUDED.counterparty_pubkey,
+          locked_at = EXCLUDED.locked_at,
+          lane_id = EXCLUDED.lane_id,
+          updated_at = NOW()
         RETURNING id`,
         [
+          V2_PROGRAM_ID.toString(),
           tradeAddress,
           parseInt(trade.tradeId.toString()),
           trade.creator.toString(),
           trade.counterparty.toString() === PublicKey.default.toString() ? null : trade.counterparty.toString(),
           trade.mint.toString(),
           trade.amount.toString(),
-          'buy',
           laneId,
-          trade.feeBps,
-          signature,
+          slot,
           timestamp,
         ]
       );
@@ -885,22 +1073,14 @@ class BlipScanIndexer {
     }
   }
 
-  private async insertEvent(escrowAddress: string, eventType: string, signature: string, slot: number, timestamp: Date, tradeId?: string) {
-    // Only insert events for V1 blockchain_trades (they have trade_events relation)
-    // For V2, we track status changes directly in v2_trades table
-    if (!tradeId) {
-      // Try to find the trade ID from escrowAddress
-      const result = await pool.query('SELECT id FROM blockchain_trades WHERE "escrowAddress" = $1', [escrowAddress]);
-      if (result.rows.length === 0) return;
-      tradeId = result.rows[0].id;
-    }
-
+  private async insertEvent(escrowAddress: string, eventType: string, signature: string, slot: number, timestamp: Date) {
+    // Insert event into trade_events table (snake_case schema)
     await pool.query(
       `INSERT INTO trade_events (
-        id, "tradeId", "escrowAddress", "eventType", signature, slot, "blockTime", signer, logs, "createdAt"
-      ) VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, $6, '', '{}', NOW())
-      ON CONFLICT DO NOTHING`,
-      [tradeId, escrowAddress, eventType, signature, slot, timestamp]
+        trade_pda, event_type, signature, slot, log_index, timestamp
+      ) VALUES ($1, $2, $3, $4, 0, $5)
+      ON CONFLICT (signature, log_index) DO NOTHING`,
+      [escrowAddress, eventType, signature, slot, timestamp]
     );
   }
 }
